@@ -402,8 +402,9 @@ impl Repository {
     /// If the cache is not found, it calculates the changed files and adds them
     /// to the cache via [`Self::commit_changed_files_no_cache`].
     fn commit_changed_files(&self, commit: &Commit) -> Vec<PathBuf> {
-        // Cache key is generated from the repository path and commit id
-        let cache_key = format!("commit_id:{}", commit.id());
+        // v2: root-commit paths no longer gain a leading slash or a doubled
+        // separator. Entries written before that fix must not be reused.
+        let cache_key = format!("commit_id:v2:{}", commit.id());
 
         // Check the cache first.
         {
@@ -417,10 +418,7 @@ impl Repository {
 
         // If the cache is not found, calculate the result and set it to the cache.
         let result = self.commit_changed_files_no_cache(commit);
-        match bincode::encode_to_vec(
-            self.commit_changed_files_no_cache(commit),
-            bincode::config::standard(),
-        ) {
+        match bincode::encode_to_vec(&result, bincode::config::standard()) {
             Ok(v) => {
                 if let Err(e) = cacache::write_sync_with_algo(
                     cacache::Algorithm::Xxh3,
@@ -474,8 +472,15 @@ impl Repository {
                         return 0;
                     }
                     let name = entry.name().expect("failed to get entry name");
-                    let entry_path = if dir == "," {
+                    // `git_tree_walk` passes "" at the repository root and a
+                    // prefix that already ends with '/' for every directory.
+                    // Comparing with "," and always inserting '/' produced
+                    // `/README.md` and `dir//file`, so include/exclude globs
+                    // missed files added by the root commit.
+                    let entry_path = if dir.is_empty() {
                         name.to_string()
+                    } else if dir.ends_with('/') {
+                        format!("{dir}{name}")
                     } else {
                         format!("{dir}/{name}")
                     };
@@ -1462,5 +1467,49 @@ mod test {
             );
             assert!(!retain, "empty commit, include: **");
         }
+    }
+
+    /// Files added by the root commit must use the same repo-relative paths as
+    /// later diffs, so include/exclude globs can match them.
+    #[test]
+    fn include_path_matches_files_added_by_root_commit() {
+        let (repo, _temp_dir) = create_temp_repo();
+        let new_pattern = |input: &str| {
+            Repository::normalize_pattern(Pattern::new(input).expect("valid pattern"))
+        };
+        let root = create_commit_with_files(&repo, vec![
+            ("README.md", "root"),
+            ("other/foo.txt", "foo"),
+            ("other/nested/bar.txt", "bar"),
+        ]);
+
+        let mut changed = repo.commit_changed_files(&root);
+        changed.sort();
+        assert_eq!(changed, vec![
+            PathBuf::from("README.md"),
+            PathBuf::from("other/foo.txt"),
+            PathBuf::from("other/nested/bar.txt"),
+        ],);
+
+        for pattern in [
+            "README.md",
+            "*.md",
+            "other/foo.txt",
+            "other/nested/bar.txt",
+            "other/",
+        ] {
+            assert!(
+                repo.should_retain_commit(&root, Some(vec![new_pattern(pattern)]).as_ref(), None),
+                "root commit should match include pattern {pattern}"
+            );
+        }
+        assert!(
+            !repo.should_retain_commit(
+                &root,
+                Some(vec![new_pattern("missing.txt")]).as_ref(),
+                None,
+            ),
+            "root commit should not match an unrelated include pattern"
+        );
     }
 }
